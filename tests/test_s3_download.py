@@ -82,8 +82,8 @@ def objects(s3):
     return sorted(o["Key"] for o in s3.list_objects_v2(Bucket=BUCKET).get("Contents", []))
 
 
-def manifest(s3):
-    body = s3.get_object(Bucket=BUCKET, Key="mrf/manifest.csv")["Body"].read().decode()
+def manifest(s3, key="mrf/manifest.csv"):
+    body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode()
     return {(r["ccn"], r["mrf_url"]): r for r in csv.DictReader(io.StringIO(body))}
 
 
@@ -206,7 +206,8 @@ def test_prune_removes_wrong_matches_from_s3_and_the_manifest(catalog, s3, http)
     assert removed == ["mrf/MA/220002/b_prices.json.gz"]
     assert "mrf/MA/220002/b_prices.json.gz" not in objects(s3)
     assert "mrf/CA/050001/ca.csv.gz" in objects(s3) and "mrf/MA/220001/a_standardcharges.csv.gz" in objects(s3)
-    assert {c for c, _ in manifest(s3)} == {"220001"}
+    assert {c for c, _ in manifest(s3, "mrf/manifests/MA.csv")} == {"220001"}
+    assert {c for c, _ in manifest(s3)} == {"220001"}          # the shared manifest is cleaned too
 
 
 def test_prune_dry_run_changes_nothing(catalog, s3, http):
@@ -230,6 +231,7 @@ def test_prune_also_drops_failed_rows_for_excluded_hospitals(catalog, s3, http):
               log=lambda *_: None)
 
     assert ("220002", "https://b.org/download?id=7") not in manifest(s3)
+    assert ("220002", "https://b.org/download?id=7") not in manifest(s3, "mrf/manifests/MA.csv")
 
 
 def test_prune_cannot_be_combined_with_ccn_or_limit(catalog, monkeypatch):
@@ -361,6 +363,44 @@ def test_the_session_does_not_retry_429_or_wait_for_retry_after():
     retry = s3d.http_session().get_adapter("https://x.org").max_retries
     assert 429 not in retry.status_forcelist and 503 in retry.status_forcelist
     assert retry.respect_retry_after_header is False
+
+
+# --------------------------------------------------------------------------- parallel runs
+
+def test_runs_for_different_states_keep_separate_manifests(catalog, s3, http):
+    routes, _ = http
+    routes["https://a.org/files/a_standardcharges.csv"] = lambda: response(200, b"a\n", {"Content-Type": "text/csv"})
+    routes["https://ca.org/ca.csv"] = lambda: response(200, b"c\n", {"Content-Type": "text/csv"})
+    # Two people, two states, at the same time: each run writes its own manifest and run record.
+    run(s3d.plan(states=["MA"], ccns=["220001"]), s3, selection={"state": ["MA"]})
+    run(s3d.plan(states=["CA"]), s3, selection={"state": ["CA"]})
+
+    assert {c for c, _ in manifest(s3, "mrf/manifests/MA.csv")} == {"220001"}
+    assert {c for c, _ in manifest(s3, "mrf/manifests/CA.csv")} == {"050001"}
+    assert "mrf/manifests/MA.snapshot.json" in objects(s3) and "mrf/manifests/CA.snapshot.json" in objects(s3)
+    assert "mrf/manifest.csv" not in objects(s3)
+
+
+def test_a_new_state_manifest_starts_from_that_states_rows_in_the_shared_one(catalog, s3, http):
+    routes, calls = http
+    routes["https://a.org/files/a_standardcharges.csv"] = lambda: response(200, b"a\n", {"Content-Type": "text/csv"})
+    routes["https://ca.org/ca.csv"] = lambda: response(200, b"c\n", {"Content-Type": "text/csv"})
+    run(s3d.plan(ccns=["220001", "050001"]), s3)                   # an older run, shared manifest
+    calls.clear()
+
+    [r] = run(s3d.plan(states=["MA"], ccns=["220001"]), s3, selection={"state": ["MA"]})
+
+    assert r.status == "skipped" and calls == []
+    row = manifest(s3, "mrf/manifests/MA.csv")[("220001", "https://a.org/files/a_standardcharges.csv")]
+    assert row["sha256"] == hashlib.sha256(b"a\n").hexdigest()           # checksum carried over
+    assert {c for c, _ in manifest(s3, "mrf/manifests/MA.csv")} == {"220001"}   # only MA rows
+
+
+def test_manifest_keys():
+    assert s3d.manifest_key("mrf", ["pa", "KY"]) == "mrf/manifests/KY-PA.csv"
+    assert s3d.manifest_key("mrf", []) == "mrf/manifest.csv"
+    assert s3d.snapshot_key("mrf/manifest.csv") == "mrf/snapshot.json"
+    assert s3d.snapshot_key("mrf/manifests/PA.csv") == "mrf/manifests/PA.snapshot.json"
 
 
 # --------------------------------------------------------------------------- command line

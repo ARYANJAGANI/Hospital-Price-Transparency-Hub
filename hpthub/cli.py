@@ -124,19 +124,21 @@ def cmd_s3_download(a):
         if a.prune:
             print("\nFiles in S3 that --prune would delete:")
             removed = s3d.prune(items, s3=s3d.s3_client(a.profile, a.region), bucket=a.bucket,
-                                prefix=a.prefix, states=a.state, dry_run=True)
+                                prefix=a.prefix, states=a.state, dry_run=True, manifest_file=a.manifest)
             print(f"{len(removed)} file(s) would be deleted. Nothing was changed.")
         return
 
     s3 = s3d.s3_client(a.profile, a.region)
     if a.prune:
-        removed = s3d.prune(items, s3=s3, bucket=a.bucket, prefix=a.prefix, states=a.state)
+        removed = s3d.prune(items, s3=s3, bucket=a.bucket, prefix=a.prefix, states=a.state,
+                            manifest_file=a.manifest)
         print(f"Pruned {len(removed)} file(s) that are no longer in the plan.")
     selection = {"state": a.state, "ccn": a.ccn, "limit": a.limit, "exclude_ccn": a.exclude_ccn}
     results = s3d.run(items, s3=s3, bucket=a.bucket, prefix=a.prefix, workers=a.workers,
-                      selection=selection)
+                      selection=selection, manifest_file=a.manifest)
+    key = a.manifest or s3d.manifest_key(a.prefix, a.state)
     print(s3d.summary(results, skipped))
-    print(f"Manifest: s3://{a.bucket}/{a.prefix}/manifest.csv  Run record: s3://{a.bucket}/{a.prefix}/snapshot.json")
+    print(f"Manifest: s3://{a.bucket}/{key}  Run record: s3://{a.bucket}/{s3d.snapshot_key(key)}")
 
 
 def main(argv=None):
@@ -189,6 +191,9 @@ def main(argv=None):
     s.add_argument("--limit", type=int, default=None, help="Only the first N files of the selection")
     s.add_argument("--exclude-ccn", nargs="+", default=[],
                    help="Leave these hospitals out, e.g. known wrong matches (#137)")
+    s.add_argument("--manifest", default=None,
+                   help="Manifest key in the bucket (default: mrf/manifests/<STATE>.csv with --state, "
+                        "else mrf/manifest.csv)")
     s.add_argument("--prune", action="store_true",
                    help="Delete files in S3 (and their manifest rows) that are no longer in the plan; "
                         "with --dry-run, only list them")

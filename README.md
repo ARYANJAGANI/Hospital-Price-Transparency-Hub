@@ -260,13 +260,19 @@ Only links with a confirmed match (`match_status` starting with
 `matched`) are included. When several hospitals list the same link,
 the file is downloaded once and copied inside S3.
 
-Every attempt is recorded in `mrf/manifest.csv` in the bucket, one row
-per file: CCN, state, source URL, S3 key, status (`uploaded`, `copied`,
+Every attempt is recorded in a manifest in the bucket. A run with
+`--state` writes its own, `mrf/manifests/<STATE>.csv` (for example
+`mrf/manifests/PA.csv`, or `mrf/manifests/KY-PA.csv` for two states), so
+several people can download different states at the same time without
+overwriting each other's rows; a new state manifest starts from that
+state's rows in the older shared `mrf/manifest.csv`. Without `--state`
+the run uses `mrf/manifest.csv`, and `--manifest` picks another key. One
+row per file: CCN, state, source URL, S3 key, status (`uploaded`, `copied`,
 `skipped` or `failed`), original and gzipped size, SHA-256 of the
 original file, HTTP status, content type, seconds and error, plus the
 catalog's `match_status`, `match_score` and `txt_check` for the link and
-the catalog commit it came from. Each run is also recorded in
-`mrf/snapshot.json`: the last commit that changed the price-file links
+the catalog commit it came from. Each run is also recorded next to its manifest, in
+`mrf/manifests/<STATE>.snapshot.json` (or `mrf/snapshot.json`): the last commit that changed the price-file links
 (`data/discovery/hospital_mrfs.csv`), when the catalog was built, the
 selection, start and end times and the counts. A file
 already in S3 is skipped, so an interrupted run can simply be started

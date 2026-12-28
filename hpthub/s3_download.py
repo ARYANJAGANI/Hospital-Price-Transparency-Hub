@@ -5,8 +5,10 @@ multipart upload, so nothing has to fit on local disk. Objects go to
 
     s3://<bucket>/<prefix>/<state>/<ccn>/<file name>.gz
 
-and every attempt is recorded in s3://<bucket>/<prefix>/manifest.csv, one row per object
-(the latest attempt wins). A file that is already in S3 is skipped, so a run can restart.
+and every attempt is recorded in a manifest, one row per object (the latest attempt wins):
+s3://<bucket>/<prefix>/manifests/<STATE>.csv for a run with --state, so people downloading
+different states at the same time never overwrite each other's rows, else
+s3://<bucket>/<prefix>/manifest.csv. A file that is already in S3 is skipped, so a run can restart.
 When several hospitals list the same link, the file is downloaded once and copied inside S3.
 
 Blocks (HTTP 403, 429, Cloudflare or other bot checks, HTML pages) are recorded in the
@@ -228,13 +230,22 @@ class Manifest:
     def _id(row: dict) -> str:
         return row["s3_key"] or f"{row['ccn']}|{row['mrf_url']}"
 
-    def load(self) -> "Manifest":
+    def _read(self, key: str) -> list[dict] | None:
         try:
-            body = self.s3.get_object(Bucket=self.bucket, Key=self.key)["Body"].read()
+            body = self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read()
         except self.s3.exceptions.NoSuchKey:
-            return self
-        for row in csv.DictReader(io.StringIO(body.decode("utf-8"))):
-            self.rows[self._id(row)] = {k: row.get(k, "") for k in MANIFEST_FIELDS}
+            return None
+        return [{k: row.get(k, "") for k in MANIFEST_FIELDS}
+                for row in csv.DictReader(io.StringIO(body.decode("utf-8")))]
+
+    def load(self, seed_key: str = "", states=None) -> "Manifest":
+        """Read the manifest; a new one starts from these states' rows in seed_key, if any."""
+        rows = self._read(self.key)
+        if rows is None and seed_key and seed_key != self.key:
+            scope = {s.strip().upper() for s in states or [] if s.strip()}
+            rows = [r for r in self._read(seed_key) or [] if not scope or r["state"] in scope]
+        for row in rows or []:
+            self.rows[self._id(row)] = row
         return self
 
     def add(self, row: dict) -> None:
@@ -465,14 +476,29 @@ def catalog_info() -> dict:
     return info
 
 
+def manifest_key(prefix: str = PREFIX, states=None) -> str:
+    """Where a run's manifest lives: one per selection of states, else the shared one."""
+    scope = sorted({s.strip().upper() for s in states or [] if s.strip()})
+    return f"{prefix}/manifests/{'-'.join(scope)}.csv" if scope else f"{prefix}/manifest.csv"
+
+
+def snapshot_key(manifest: str) -> str:
+    head, _, name = manifest.rpartition("/")
+    if name == "manifest.csv":
+        return f"{head}/snapshot.json"
+    return f"{head}/{name.removesuffix('.csv')}.snapshot.json"
+
+
 def prune(items: list[Item], *, s3, bucket: str = BUCKET, prefix: str = PREFIX, states=None,
-          dry_run: bool = False, log=print) -> list[str]:
+          dry_run: bool = False, log=print, manifest_file: str | None = None) -> list[str]:
     """Make S3 match the plan: delete objects and manifest rows the plan no longer has.
 
     Only looks under the given states (all states when none are given), so files of other
     states are never touched. Use it after excluding wrong matches (#137) or a catalog fix.
     """
-    manifest = Manifest(s3, bucket, f"{prefix}/manifest.csv").load()
+    key = manifest_file or manifest_key(prefix, states)
+    shared = f"{prefix}/manifest.csv"
+    manifest = Manifest(s3, bucket, key).load(seed_key=shared, states=states)
     keep_keys = {it.key for it in items}
     keep_links = {(it.ccn, it.url) for it in items}
     scope = sorted({s.strip().upper() for s in states or [] if s.strip()})
@@ -501,12 +527,22 @@ def prune(items: list[Item], *, s3, bucket: str = BUCKET, prefix: str = PREFIX, 
             manifest.remove(row_id)
     if not dry_run:
         manifest.save()
+        if key != shared:                 # rows for these states may also sit in the shared manifest
+            old = Manifest(s3, bucket, shared)
+            existing = old._read(shared)
+            if existing is not None:
+                for row in existing:
+                    in_scope = not scope or row["state"] in scope
+                    kept = row["s3_key"] in keep_keys or (not row["s3_key"]
+                                                          and (row["ccn"], row["mrf_url"]) in keep_links)
+                    if not in_scope or kept:
+                        old.rows[old._id(row)] = row
+                old.save()
     return removed
 
 
-def write_snapshot(s3, bucket: str, prefix: str, run_info: dict) -> None:
-    """Record each run, and the catalog it used, in <prefix>/snapshot.json."""
-    key = f"{prefix}/snapshot.json"
+def write_snapshot(s3, bucket: str, key: str, run_info: dict) -> None:
+    """Record each run, and the catalog it used, next to its manifest (snapshot.json)."""
     try:
         doc = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
     except s3.exceptions.NoSuchKey:
@@ -518,12 +554,14 @@ def write_snapshot(s3, bucket: str, prefix: str, run_info: dict) -> None:
 
 
 def run(items: list[Item], *, s3, bucket: str = BUCKET, prefix: str = PREFIX, workers: int = 4,
-        http_factory=None, log=print, catalog: dict | None = None, selection: dict | None = None
-        ) -> list[Result]:
+        http_factory=None, log=print, catalog: dict | None = None, selection: dict | None = None,
+        manifest_file: str | None = None) -> list[Result]:
     catalog = catalog_info() if catalog is None else catalog
     commit = catalog.get("catalog_commit", "")
     started = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    manifest = Manifest(s3, bucket, f"{prefix}/manifest.csv").load()
+    states = (selection or {}).get("state")
+    key = manifest_file or manifest_key(prefix, states)
+    manifest = Manifest(s3, bucket, key).load(seed_key=f"{prefix}/manifest.csv", states=states)
     results: list[Result] = []
 
     # Download each link once: the first hospital listing a link fetches it, the others copy it.
@@ -554,7 +592,7 @@ def run(items: list[Item], *, s3, bucket: str = BUCKET, prefix: str = PREFIX, wo
         counts: dict[str, int] = {}
         for r in results:
             counts[r.status] = counts.get(r.status, 0) + 1
-        write_snapshot(s3, bucket, prefix, {
+        write_snapshot(s3, bucket, snapshot_key(key), {
             **catalog, "selection": selection or {}, "started_at": started,
             "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "files": len(results), "counts": counts})
